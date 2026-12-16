@@ -7,7 +7,7 @@ from typing import Optional, Sequence
 
 from .agent_studio_runner import add_arguments as add_agent_studio_arguments
 from .agent_studio_runner import add_stop_arguments as add_agent_studio_stop_arguments
-from .agent_studio_runner import run_agent_studio, stop_agent_studio
+from .agent_studio_runner import DEFAULT_CONTAINER, run_agent_studio, status_agent_studio, stop_agent_studio
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -21,7 +21,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_subparsers = run_parser.add_subparsers(dest="target")
     agent_studio_parser = run_subparsers.add_parser(
         "agent-studio",
-        help="Start the FedOps Agent Studio Docker container.",
+        help="Start FedOps Agent Studio in the background.",
     )
     add_agent_studio_arguments(agent_studio_parser)
     agent_studio_parser.set_defaults(func=run_agent_studio)
@@ -30,10 +30,15 @@ def build_parser() -> argparse.ArgumentParser:
     stop_subparsers = stop_parser.add_subparsers(dest="target")
     agent_studio_stop_parser = stop_subparsers.add_parser(
         "agent-studio",
-        help="Stop the FedOps Agent Studio Docker container.",
+        help="Stop FedOps Agent Studio.",
     )
     add_agent_studio_stop_arguments(agent_studio_stop_parser)
     agent_studio_stop_parser.set_defaults(func=stop_agent_studio)
+
+    status = subparsers.add_parser("status", help="Check FedOps services.")
+    studio = status.add_subparsers(dest="target").add_parser("agent-studio")
+    studio.add_argument("--container-name", default=DEFAULT_CONTAINER)
+    studio.set_defaults(func=status_agent_studio)
 
     return parser
 
