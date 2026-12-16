@@ -681,8 +681,13 @@ def _validate_args(args: argparse.Namespace) -> None:
 def _auto_mac(args):
     return (platform.system() == "Darwin" and platform.machine().lower() == "arm64"
             and args.gpu == "auto" and not args.repair_host
-            and args.image == DEFAULT_IMAGE and args.container_name == DEFAULT_CONTAINER
-            and Path(args.workspace).expanduser().resolve() == DEFAULT_WORKSPACE.resolve())
+            and args.image == DEFAULT_IMAGE and args.container_name == DEFAULT_CONTAINER)
+
+
+def _commands(container=DEFAULT_CONTAINER):
+    suffix = "" if container == DEFAULT_CONTAINER else f" --container-name {container}"
+    _status("Status command", "fedops status agent-studio" + suffix, "INFO")
+    _status("Stop command", "fedops stop agent-studio" + suffix, "INFO")
 
 
 def _native_mac(args):
@@ -690,10 +695,20 @@ def _native_mac(args):
 
     cache = _runtime_directory().parent / "native"
     port = args.port
+    workspace = Path(args.workspace).expanduser().resolve()
+    _status("Workspace", str(workspace))
     if args.dry_run:
         _status("Apple Silicon", f"native MPS probe after consent, port {port}; Docker CPU fallback", "PLAN")
         return 0
     try:
+        active = mac.running()
+        if active:
+            if active["port"] != port or active["workspace"] != str(workspace):
+                raise RuntimeError("Another native Studio is running. Run fedops stop agent-studio first.")
+            if not mac.healthy(port):
+                raise RuntimeError("Native Studio is not responding. Check fedops status agent-studio.")
+            _status("Native Studio", f"already running (PID {active['pid']})")
+            return _native_ready(port, args.no_browser)
         if not mac.trusted(cache):
             _status("Native Studio", "not authorized; using Docker", "INFO")
             return None
@@ -710,9 +725,23 @@ def _native_mac(args):
             _status("Apple MPS", "compute probe failed; using Docker CPU", "WARN")
             return None
         _status("Apple MPS", "forward/backward probe passed; requires MPS-compatible Tasks")
-        return mac.serve(root, port, args.no_browser)
+        _status("Native Studio", "starting in background", "WAIT")
+        mac.serve(root, port, workspace)
+        return _native_ready(port, args.no_browser)
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         raise AgentStudioError(f"{exc} Use --gpu cpu for Docker.") from exc
+
+
+def _native_ready(port, no_browser):
+    from . import studio_macos as mac
+
+    url = f"http://localhost:{port}"
+    _status("Agent Studio", "ready at " + url)
+    _status("Log file", str(mac.state_directory() / "studio.log"), "INFO")
+    if not no_browser and webbrowser.open(url):
+        _status("Browser", "opened " + url)
+    _commands()
+    return 0
 
 
 def run_agent_studio(args: argparse.Namespace) -> int:
@@ -733,8 +762,7 @@ def run_agent_studio(args: argparse.Namespace) -> int:
             if args.gpu != "auto" or args.repair_host:
                 raise AgentStudioError("Native Studio uses automatic device selection; Docker flags do not apply.")
             command = [str(python), str(entry), "--trust-local-tasks", "--port", str(args.port)]
-            if workspace != DEFAULT_WORKSPACE.resolve():
-                command.extend(["--workspace", str(workspace)])
+            command.extend(["--workspace", str(workspace)])
             _status("Native Studio", "Task code will run with your host permissions. Ctrl+C to stop.", "WARN")
             if args.dry_run:
                 _status("Native command", _command_text(command), "PLAN")
@@ -744,6 +772,11 @@ def run_agent_studio(args: argparse.Namespace) -> int:
             result = _native_mac(args)
             if result is not None:
                 return result
+        elif (platform.system() == "Darwin" and args.container_name == DEFAULT_CONTAINER
+              and not args.repair_host and not args.dry_run):
+            from . import studio_macos as mac
+            if mac.running():
+                raise AgentStudioError("Native Studio is running. Run fedops stop agent-studio before switching to Docker.")
         docker = _docker_cli()
         _ensure_daemon(docker, not args.no_start_docker, args.docker_timeout)
         if args.repair_host:
@@ -795,7 +828,7 @@ def run_agent_studio(args: argparse.Namespace) -> int:
         if not args.no_browser:
             webbrowser.open(url)
             _status("Browser", "opened {}".format(url))
-        _status("Stop command", "fedops stop agent-studio", "INFO")
+        _commands(args.container_name)
         return 0
     except AgentStudioError as error:
         _status("Startup failed", str(error), "ERROR")
@@ -805,15 +838,65 @@ def run_agent_studio(args: argparse.Namespace) -> int:
         return 130
 
 
+def status_agent_studio(args: argparse.Namespace) -> int:
+    from . import studio_macos as mac
+
+    if platform.system() == "Darwin" and args.container_name == DEFAULT_CONTAINER:
+        active = mac.running()
+        if active:
+            port = active["port"]
+            ready = mac.healthy(port)
+            _status("Native Studio", f"running (PID {active['pid']}) http://localhost:{port}", "OK" if ready else "WARN")
+            _status("Health", "ready" if ready else "not responding", "OK" if ready else "WARN")
+            _status("Workspace", active["workspace"])
+            _status("Log file", str(mac.state_directory() / "studio.log"), "INFO")
+            _commands()
+            return 0 if ready else 1
+    docker = shutil.which("docker")
+    if docker and _daemon_version(docker):
+        result = _run([docker, "container", "inspect", "--format",
+                       '{{.State.Status}} {{json (index .NetworkSettings.Ports "24368/tcp")}}',
+                       args.container_name])
+        if result.returncode == 0:
+            status, _, ports = result.stdout.strip().partition(" ")
+            if status == "running":
+                try:
+                    port = int(json.loads(ports)[0]["HostPort"])
+                except (IndexError, KeyError, TypeError, ValueError):
+                    _status("Docker Studio", "running; no published web port", "WARN")
+                    return 1
+                ready = mac.healthy(port)
+                _status("Docker Studio", f"running at http://localhost:{port}")
+                _status("Health", "ready" if ready else "not responding", "OK" if ready else "WARN")
+                _commands(args.container_name)
+                return 0 if ready else 1
+            _status("Docker Studio", status, "INFO")
+    if args.container_name == DEFAULT_CONTAINER and mac.healthy(DEFAULT_STUDIO_PORT):
+        _status("Agent Studio", "unmanaged service found at http://localhost:24368; check the original terminal", "WARN")
+        return 1
+    _status("Agent Studio", "not running locally", "INFO")
+    return 1
+
+
 def stop_agent_studio(args: argparse.Namespace) -> int:
     try:
+        if platform.system() == "Darwin" and args.container_name == DEFAULT_CONTAINER:
+            from . import studio_macos as mac
+            active = mac.running()
+            if active:
+                if args.dry_run:
+                    _status("Native Studio", f"would stop PID {active['pid']}", "PLAN")
+                else:
+                    mac.stop(active)
+                    _status("Native Studio", "stopped successfully")
+                return 0
         workspace = Path(args.workspace).expanduser().resolve()
         docker = _docker_cli()
         _ensure_daemon(docker, not args.no_start_docker, args.docker_timeout)
         _stop_container(docker, args.container_name, args.dry_run)
         _stop_host_bridge(workspace, args.bridge_port, args.dry_run)
         return 0
-    except AgentStudioError as error:
+    except (AgentStudioError, OSError, RuntimeError) as error:
         _status("Stop failed", str(error), "ERROR")
         return 1
     except KeyboardInterrupt:

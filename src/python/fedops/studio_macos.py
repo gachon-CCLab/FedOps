@@ -8,11 +8,14 @@ import sys
 import tempfile
 import time
 import urllib.request
-import webbrowser
+import json
+import re
+import signal
+import uuid
 
 
 # Never execute a mutable Docker tag or a user-provided image outside Docker.
-DIGEST = "sha256:9cba6327c759b57c1f41d36759861a95b12e203552828c54b0b3428a27bb482b"
+DIGEST = "sha256:895105d2ce286bf42a44db5cc81f3acc9aeeec1358aa4f4b67c15977a64242a1"
 IMAGE = "gachonccl/fedops-agent-studio@" + DIGEST
 AGENT_PORT_MIN = 24500
 AGENT_PORT_MAX = 24599
@@ -25,8 +28,8 @@ def trusted(cache):
     if not sys.stdin or not sys.stdin.isatty():
         return False
     print("Apple GPU detected. Native Studio runs Task code with your Mac permissions, "
-          "outside Docker. Only run trusted Tasks. Uses ~/fedops-workspace-native "
-          "instead of the Docker workspace.")
+          "outside Docker. Only run trusted Tasks. Docker and native Studio share "
+          "the selected workspace; Python environments are separate.")
     try:
         answer = input("Trust this Studio release for native execution? [y/N] ")
     except EOFError:
@@ -78,8 +81,7 @@ def mps_available(root):
                           timeout=45, capture_output=True).returncode == 0
 
 
-def serve(root, port, no_browser):
-    workspace = Path.home() / "fedops-workspace-native"
+def serve(root, port, workspace):
     workspace.mkdir(mode=0o700, parents=True, exist_ok=True)
     env = dict(os.environ)
     for key in ("STUDIO_FOLDER_OPENER_URL", "STUDIO_FOLDER_OPENER_TOKEN_FILE",
@@ -96,30 +98,84 @@ def serve(root, port, no_browser):
         STUDIO_RUN_HISTORY_DIR=str(workspace / ".fedops-studio/runtime-history"),
         STUDIO_WEB_DIST=str(root / "apps/studio-web/dist"),
     )
-    url = f"http://localhost:{port}"
+    directory = state_directory()
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    log = directory / "studio.log"
+    marker = "--fedops-native-" + uuid.uuid4().hex
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(log, flags, 0o600), "ab") as stream:
+        process = subprocess.Popen(
+            [str(root / ".venv/bin/python"), "-u", "-m", "studio_api.server", marker],
+            env=env, cwd=root, stdin=subprocess.DEVNULL, stdout=stream,
+            stderr=subprocess.STDOUT, start_new_session=True,
+        )
+    try:
+        deadline = time.monotonic() + 45
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise RuntimeError(f"Native Studio exited during startup. See {log}")
+            if healthy(port) and process.poll() is None:
+                break
+            time.sleep(0.4)
+        else:
+            raise RuntimeError(f"Native Studio health check timed out. See {log}")
+        state = dict(pid=process.pid, port=port, marker=marker, workspace=str(workspace))
+        temporary = directory / (marker + ".tmp")
+        temporary.write_text(json.dumps(state))
+        temporary.replace(directory / "studio.json")
+    except BaseException:
+        if process.poll() is None:
+            process.terminate()
+        raise
+    return 0
+
+
+def state_directory():
+    return Path.home() / ".fedops-agent-studio" / "runtime" / "native"
+
+
+def healthy(port):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with subprocess.Popen([str(root / ".venv/bin/python"), "-m", "studio_api.server"],
-                          env=env, cwd=root) as process:
-        try:
-            deadline = time.monotonic() + 45
-            while time.monotonic() < deadline:
-                if process.poll() is not None:
-                    raise RuntimeError("Native Studio exited during startup.")
-                try:
-                    with opener.open(f"http://127.0.0.1:{port}/api/v1/health", timeout=1) as response:
-                        if response.status == 200:
-                            break
-                except OSError:
-                    time.sleep(0.4)
-            else:
-                raise RuntimeError("Native Studio health check timed out.")
-            print(f"Native Studio: {url} · {workspace} · Ctrl+C to stop", flush=True)
-            if not no_browser:
-                webbrowser.open(url)
-            return process.wait()
-        finally:
-            if process.poll() is None:
-                process.terminate()
+    try:
+        with opener.open(f"http://127.0.0.1:{port}/api/v1/health", timeout=1) as response:
+            return response.status == 200
+    except OSError:
+        return False
+
+
+def running():
+    """Check the detached session and unique launcher argument before signaling any PID."""
+    try:
+        state = json.loads((state_directory() / "studio.json").read_text())
+        pid = state["pid"]
+        marker = state["marker"]
+        if not isinstance(pid, int) or pid < 2 or not re.fullmatch(r"--fedops-native-[0-9a-f]{32}", marker):
+            return None
+        if not isinstance(state["port"], int) or not 1024 <= state["port"] <= 65535:
+            return None
+        if not isinstance(state["workspace"], str) or os.getsid(pid) != pid:
+            return None
+        result = subprocess.run(["/bin/ps", "-ww", "-p", str(pid), "-o", "command="],
+                                capture_output=True, text=True, timeout=3)
+        if result.returncode == 0 and result.stdout.rstrip().endswith(" -m studio_api.server " + marker):
+            return state
+    except (OSError, TypeError, ValueError, KeyError, OverflowError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def stop(state):
+    if running() != state:
+        raise RuntimeError("Native Studio process identity changed; stop cancelled.")
+    os.kill(state["pid"], signal.SIGTERM)
+    deadline = time.monotonic() + 15
+    while running() == state:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Native Studio is still stopping. Check fedops status agent-studio.")
+        time.sleep(0.25)
+    path = state_directory() / "studio.json"
+    if path.exists() and json.loads(path.read_text()) == state:
+        path.unlink()
 
 
 def check_port(port):

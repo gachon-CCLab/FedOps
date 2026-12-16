@@ -55,13 +55,18 @@ llama-cpp-python 빌드 시 Xcode Command Line Tools와 CMake가 필요할 수 �
 
 - **신뢰한 Task만 실행하세요.** 네이티브 Task는 Docker 격리 없이 Mac 사용자 권한으로 실행됩니다.
   실행 전 MPS 순전파·역전파를 확인합니다. 실제 Task도 MPS를 지원해야 합니다.
-- 기본 주소는 Docker와 같은 http://localhost:24368 이며 터미널에서 Ctrl+C로 종료합니다.
+- 기본 주소는 Docker와 같은 http://localhost:24368 입니다. 시작 로그 출력 후 백그라운드에서 실행되며
+  네이티브 서버 로그는 `~/.fedops-agent-studio/runtime/native/studio.log`에 기록됩니다.
   다른 웹 포트가 필요하면 `fedops run agent-studio --port 24388`처럼 지정합니다.
   네이티브 Agent 포트는 24500–24599로 고정되므로 기존 네이티브 Studio는 먼저 종료하세요.
-- 네이티브 작업공간은 `~/fedops-workspace-native`이며 Docker 작업공간을 변경하거나
-  자동 이전하지 않습니다. 기존 Docker 작업공간은 `fedops run agent-studio --gpu cpu`로 엽니다.
+- Docker와 네이티브 모두 `~/fedops-workspace`를 사용합니다. 같은 서버와 계정으로
+  로그인하면 같은 프로젝트와 Agent가 표시됩니다. 같은 작업공간의 Studio는 하나씩 실행하세요.
+  Python 실행 환경과 동기화 상태만 OS·아키텍처·가속기별로 분리합니다. 기존 .venv는 덮어쓰지
+  않으며, 새 환경에서 Task를 처음 실행하기 전 Sync environment를 진행하세요.
+- 이전 네이티브 전용 자료는 자동 병합하지 않습니다. 필요한 경우
+  `fedops run agent-studio --workspace ~/fedops-workspace-native`로 따로 열 수 있습니다.
 - 동의를 거부하거나 동의 기록이 없는 비대화형 실행, MPS 연산 검사 실패,
-  사용자 지정 이미지·컨테이너·별도 작업공간에서는 Docker 경로를 사용합니다.
+  사용자 지정 이미지·컨테이너에서는 Docker 경로를 사용합니다.
 
 Docker 경로에서는 OS와 CPU architecture에 맞는
 `gachonccl/fedops-agent-studio:latest` 이미지를 확인하고,
@@ -95,12 +100,15 @@ Workspace, Studio port 또는 GPU 모드를 명시하려면 다음 옵션을 사
 fedops run agent-studio --workspace ~/fedops-workspace --port 24368 --gpu auto
 ```
 
-Agent Studio와 로컬 Host integration을 종료하고 결과를 확인하려면 다음 명령을
-사용합니다.
+실행 상태와 접속 주소를 확인하거나 종료합니다. 상태 조회는 Docker를 시작하지 않습니다.
 
 ```bash
+fedops status agent-studio
 fedops stop agent-studio
 ```
+
+이전 버전의 포그라운드 실행은 기존 터미널에서 Ctrl+C로 먼저 종료하세요.
+개발 체크아웃을 직접 지정한 `--trusted-native-studio`도 포그라운드 전용입니다.
 
 폴더 열기만 실패하면 **Docker가 실행 중인 컴퓨터**의 터미널에서 다음 명령으로
 호스트 연결을 복구하고 컨테이너 내부에서 연결을 확인합니다. 이미지 다운로드나

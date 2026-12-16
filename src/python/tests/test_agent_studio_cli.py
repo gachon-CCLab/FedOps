@@ -19,6 +19,7 @@ class AgentStudioCliTest(unittest.TestCase):
         runner = agent_studio_runner
         for system, arch, options, expected in [
             ("Darwin", "arm64", [], True),
+            ("Darwin", "arm64", ["--workspace", "custom"], True),
             ("Darwin", "arm64", ["--gpu", "cpu"], False),
             ("Darwin", "arm64", ["--repair-host"], False),
             ("Darwin", "arm64", ["--image", "custom"], False),
@@ -38,6 +39,8 @@ class AgentStudioCliTest(unittest.TestCase):
         args = build_parser().parse_args(["run", "agent-studio"])
         with tempfile.TemporaryDirectory() as tmp, patch.object(
             agent_studio_runner, "_runtime_directory", return_value=Path(tmp) / "runtime"
+        ), patch.object(mac, "running", return_value=None), patch.object(
+            agent_studio_runner.webbrowser, "open", return_value=False
         ), patch.object(mac, "trusted", return_value=False) as trust, patch.object(
             mac, "check_port"
         ) as port, patch.object(mac, "mps_available", return_value=False) as probe, patch.object(
@@ -54,12 +57,72 @@ class AgentStudioCliTest(unittest.TestCase):
             serve.assert_not_called()
             probe.return_value = True
             self.assertEqual(agent_studio_runner._native_mac(args), 0)
-            serve.assert_called_once_with(root, 24368, False)
+            common = (Path.home() / "fedops-workspace").resolve()
+            serve.assert_called_once_with(root, 24368, common)
             for requested in (24368, 24388):
                 args = build_parser().parse_args(["run", "agent-studio", "--port", str(requested)])
                 self.assertEqual(agent_studio_runner._native_mac(args), 0)
                 port.assert_called_with(requested)
-                serve.assert_called_with(root, requested, False)
+                serve.assert_called_with(root, requested, common)
+            args.workspace = tmp
+            self.assertEqual(agent_studio_runner._native_mac(args), 0)
+            serve.assert_called_with(root, 24388, Path(tmp).resolve())
+
+    def test_native_and_docker_use_the_same_workspace_and_history(self):
+        from fedops import studio_macos as mac
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            workspace = base / "shared projects"
+            with patch.object(mac, "state_directory", return_value=base), patch.object(
+                mac.subprocess, "Popen", side_effect=OSError("test only")
+            ) as spawn:
+                with self.assertRaisesRegex(OSError, "test only"):
+                    mac.serve(base, 24368, workspace)
+            self.assertTrue(spawn.call_args.kwargs["start_new_session"])
+            env = spawn.call_args.kwargs["env"]
+            self.assertEqual(env["WORKSPACE_DIR"], str(workspace))
+            self.assertEqual(env["STUDIO_HOST_WORKSPACE_DIR"], str(workspace))
+            self.assertEqual(env["STUDIO_RUN_HISTORY_DIR"], str(workspace / ".fedops-studio/runtime-history"))
+            command = agent_studio_runner.build_container_command(
+                "docker", image=agent_studio_runner.DEFAULT_IMAGE, container_name="studio",
+                workspace=workspace, studio_port=24368, token_file=None, bridge_port=5602,
+                nvidia=False,
+            )
+            self.assertIn(f"{workspace}:/workspace", command)
+
+    def test_native_status_and_stop_do_not_require_docker(self):
+        from fedops import studio_macos as mac
+        state = {"pid": 123, "port": 24368, "workspace": "/sample"}
+        with patch.object(agent_studio_runner.platform, "system", return_value="Darwin"), patch.object(
+            mac, "running", return_value=state
+        ), patch.object(mac, "healthy", return_value=True), patch.object(
+            mac, "stop"
+        ) as stop, patch.object(agent_studio_runner, "_docker_cli", side_effect=AssertionError):
+            for command in (["status"], ["stop", "--dry-run"], ["stop"]):
+                args = build_parser().parse_args([command[0], "agent-studio", *command[1:]])
+                self.assertEqual(args.func(args), 0)
+            stop.assert_called_once_with(state)
+
+    def test_stale_native_pid_is_not_signalled(self):
+        from fedops import studio_macos as mac
+        with patch.object(mac, "running", return_value=None), patch.object(os, "kill") as kill:
+            with self.assertRaises(RuntimeError):
+                mac.stop({"pid": 123})
+            kill.assert_not_called()
+
+    def test_docker_status_uses_published_port_without_starting_docker(self):
+        from fedops import studio_macos as mac
+        args = build_parser().parse_args(["status", "agent-studio", "--container-name", "test"])
+        result = subprocess.CompletedProcess([], 0, 'running [{"HostPort":"24377"}]')
+        with patch.object(agent_studio_runner.shutil, "which", return_value="docker"), patch.object(
+            agent_studio_runner, "_daemon_version", return_value="test"
+        ), patch.object(agent_studio_runner, "_run", return_value=result), patch.object(
+            mac, "healthy", return_value=True
+        ) as health:
+            self.assertEqual(args.func(args), 0)
+            health.assert_called_once_with(24377)
+            result.stdout = "exited null"
+            self.assertEqual(args.func(args), 1)
 
     def test_healthy_current_bridge_is_reused_without_restart(self):
         with tempfile.TemporaryDirectory() as directory:
