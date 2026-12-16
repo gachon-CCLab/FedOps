@@ -54,7 +54,12 @@ class AgentStudioCliTest(unittest.TestCase):
             serve.assert_not_called()
             probe.return_value = True
             self.assertEqual(agent_studio_runner._native_mac(args), 0)
-            serve.assert_called_once_with(root, 24388, False)
+            serve.assert_called_once_with(root, 24368, False)
+            for requested in (24368, 24388):
+                args = build_parser().parse_args(["run", "agent-studio", "--port", str(requested)])
+                self.assertEqual(agent_studio_runner._native_mac(args), 0)
+                port.assert_called_with(requested)
+                serve.assert_called_with(root, requested, False)
 
     def test_healthy_current_bridge_is_reused_without_restart(self):
         with tempfile.TemporaryDirectory() as directory:
