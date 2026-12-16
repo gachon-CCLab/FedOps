@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -39,14 +40,29 @@ def _asset_path(filename: str) -> Path:
 
 
 def print_banner() -> None:
+    logo = _asset_path("fedops_logo_ascii.txt")
+    color = (
+        sys.stdout.isatty()
+        and "NO_COLOR" not in os.environ
+        and os.environ.get("TERM") != "dumb"
+        and os.environ.get("COLORTERM", "").lower() in {"truecolor", "24bit"}
+    )
     parts = [
         path.read_text(encoding="utf-8").rstrip()
         for path in (
-            _asset_path("fedops_logo_ascii.txt"),
+            logo,
             _asset_path("fedops-agent-studio-ascii.txt"),
         )
         if path.is_file()
     ]
+    if color and logo.is_file() and parts:
+        # Studio icon: sky blue large tiles, blue small tiles.
+        def tile(match):
+            block = match.group()
+            rgb = "110;193;253" if block[0] == "▓" else "0;108;239"
+            return f"\033[38;2;{rgb}m{'█' * len(block)}\033[0m"
+
+        parts[0] = re.sub("▓+|█+", tile, parts[0])
     print("\n\n".join(parts) or "FedOps Agent Studio", flush=True)
 
 
