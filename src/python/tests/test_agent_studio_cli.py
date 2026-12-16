@@ -15,6 +15,47 @@ from fedops.cli import build_parser
 
 
 class AgentStudioCliTest(unittest.TestCase):
+    def test_auto_mac_only_for_standard_apple_silicon_launch(self):
+        runner = agent_studio_runner
+        for system, arch, options, expected in [
+            ("Darwin", "arm64", [], True),
+            ("Darwin", "arm64", ["--gpu", "cpu"], False),
+            ("Darwin", "arm64", ["--repair-host"], False),
+            ("Darwin", "arm64", ["--image", "custom"], False),
+            ("Darwin", "x86_64", [], False),
+            ("Linux", "arm64", [], False),
+            ("Linux", "x86_64", [], False),
+            ("Windows", "AMD64", [], False),
+        ]:
+            args = build_parser().parse_args(["run", "agent-studio", *options])
+            with patch.object(runner.platform, "system", return_value=system), patch.object(
+                runner.platform, "machine", return_value=arch
+            ):
+                self.assertEqual(runner._auto_mac(args), expected)
+
+    def test_native_requires_consent_and_a_working_mps_probe(self):
+        from fedops import studio_macos as mac
+        args = build_parser().parse_args(["run", "agent-studio"])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            agent_studio_runner, "_runtime_directory", return_value=Path(tmp) / "runtime"
+        ), patch.object(mac, "trusted", return_value=False) as trust, patch.object(
+            mac, "check_port"
+        ) as port, patch.object(mac, "mps_available", return_value=False) as probe, patch.object(
+            mac, "serve", return_value=0
+        ) as serve, patch.object(mac.shutil, "which", return_value="uv"):
+            self.assertIsNone(agent_studio_runner._native_mac(args))
+            port.assert_not_called()
+            trust.return_value = True
+            root = Path(tmp) / "native" / mac.DIGEST.split(":")[1]
+            (root / ".venv/bin").mkdir(parents=True)
+            (root / ".venv/bin/python").touch()
+            (root / ".ready").touch()
+            self.assertIsNone(agent_studio_runner._native_mac(args))
+            serve.assert_not_called()
+            probe.return_value = True
+            self.assertEqual(agent_studio_runner._native_mac(args), 0)
+            serve.assert_called_once_with(root, 24388, False)
+
     def test_healthy_current_bridge_is_reused_without_restart(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -430,11 +471,14 @@ class AgentStudioCliTest(unittest.TestCase):
             banner = output.getvalue()
             self.assertIn("FedOps Agent Studio", banner)
             if tty and not disabled:
-                self.assertIn("\033[38;2;110;193;253m" + "█" * 16 + "\033[0m", banner)
-                self.assertIn("\033[38;2;0;108;239m" + "█" * 12 + "\033[0m", banner)
+                self.assertIn("\033[38;2;110;193;253m▗▄" + "█" * 16 + "▄▖\033[0m", banner)
+                self.assertIn("\033[38;2;0;108;239m▗▄" + "█" * 11 + "▄▖\033[0m", banner)
             else:
                 self.assertNotIn("\033", banner)
-                self.assertIn("▓" * 16 + "    " + "█" * 12, banner)
+                self.assertIn("▓" * 20 + "     " + "█" * 15, banner)
+                self.assertEqual(banner.splitlines()[7].strip(), "▝▀" + "▓" * 18)
+                self.assertEqual(banner.splitlines()[8].strip(), "▓" * 18 + "▄▖")
+            self.assertNotIn("░", banner)
 
     def test_ascii_banner_is_part_of_the_fedops_package(self):
         assets = Path(agent_studio_runner.__file__).parent / "assets"

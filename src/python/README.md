@@ -46,15 +46,32 @@ Docker Desktop 또는 Docker Engine이 설치된 환경에서 다음 명령으�
 fedops run agent-studio
 ```
 
-이 명령은 현재 OS와 CPU architecture에 맞는
+Apple Silicon Mac에서는 처음에 네이티브 실행을 신뢰할지 묻습니다. 동의하면
+Docker에서 지정된 공식 Studio 이미지의 앱 파일만 가져와 별도 Python 3.12 환경을
+준비합니다. 개발 저장소는 필요하지 않습니다. 첫 설치에는 인터넷과 Docker가 필요하며
+llama-cpp-python 빌드 시 Xcode Command Line Tools와 CMake가 필요할 수 있습니다.
+같은 이미지에서는 이후 동의와 설치를 재사용합니다. 네이티브 버전은 CLI에 고정되므로
+최신 버전을 사용하려면 fedops 패키지를 업데이트합니다.
+
+- **신뢰한 Task만 실행하세요.** 네이티브 Task는 Docker 격리 없이 Mac 사용자 권한으로 실행됩니다.
+  실행 전 MPS 순전파·역전파를 확인합니다. 실제 Task도 MPS를 지원해야 합니다.
+- 기본 주소는 http://127.0.0.1:24388 이며 터미널에서 Ctrl+C로 종료합니다.
+  기존 개발용 Studio가 실행 중이면 먼저 종료하세요. Agent 포트는 24500–24599입니다.
+- 네이티브 작업공간은 `~/fedops-workspace-native`이며 Docker 작업공간을 변경하거나
+  자동 이전하지 않습니다. 기존 Docker 작업공간은 `fedops run agent-studio --gpu cpu`로 엽니다.
+- 동의를 거부하거나 동의 기록이 없는 비대화형 실행, MPS 연산 검사 실패,
+  사용자 지정 이미지·컨테이너·별도 작업공간에서는 Docker 경로를 사용합니다.
+
+Docker 경로에서는 OS와 CPU architecture에 맞는
 `gachonccl/fedops-agent-studio:latest` 이미지를 확인하고,
 `~/fedops-workspace`를 로컬 Workspace로 연결한 뒤 브라우저를 엽니다.
 Task별 Python 환경과 데이터는 Workspace에 유지하고, 반복 환경 Sync에 사용하는 uv
 package/Python cache는 `fedops-agent-studio-uv` Docker volume에 보존합니다. 따라서
 컨테이너와 이미지가 교체되어도 cache를 재사용하며, 특히 Windows Docker Desktop에서
 불필요한 재다운로드와 압축 해제 비용을 줄입니다.
-NVIDIA Container Runtime이 준비된 Linux/Windows 환경에서는 GPU를 자동 사용하고,
-그 외 환경에서는 CPU 모드로 실행합니다.
+Linux·Windows/WSL에서는 컨테이너의 NVIDIA GPU 접근을 검사합니다. Linux에서는
+AMD/Intel 장치도 확인하며, 사용할 수 있는 장치가 없으면 CPU로 실행합니다.
+실제 가속 여부는 Task 환경 동기화 후 확인하세요.
 
 기본 Docker bind address는 `0.0.0.0`입니다. 따라서 같은 실행으로
 `localhost`, `127.0.0.1`, 호스트의 LAN IP에서 접속할 수 있습니다. 호스트

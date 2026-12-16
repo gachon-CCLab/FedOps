@@ -5,7 +5,7 @@ with open("README.md", encoding="utf-8") as f:
 
 setup(
     name="fedops",
-    version="1.1.30.22",
+    version="1.1.30.23",
     author="Semo Yang",
     author_email="tpah20@gmail.com",
     description="FL Lifecycle Operations Management Platform",
@@ -15,6 +15,7 @@ setup(
     packages=find_packages(),
     package_data={"fedops": ["assets/*.txt", "_release.json"]},
     install_requires=[
+        "uv>=0.11.32; sys_platform == 'darwin' and platform_machine == 'arm64'",
         "flwr>=1.0.0",
         "flwr[simulation]",
         "fastapi>=0.70.1",

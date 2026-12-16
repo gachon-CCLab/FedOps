@@ -59,10 +59,10 @@ def print_banner() -> None:
         # Studio icon: sky blue large tiles, blue small tiles.
         def tile(match):
             block = match.group()
-            rgb = "110;193;253" if block[0] == "▓" else "0;108;239"
-            return f"\033[38;2;{rgb}m{'█' * len(block)}\033[0m"
+            rgb = "110;193;253" if "▓" in block else "0;108;239"
+            return f"\033[38;2;{rgb}m{block.replace('▓', '█')}\033[0m"
 
-        parts[0] = re.sub("▓+|█+", tile, parts[0])
+        parts[0] = re.sub(r"\S+", tile, parts[0])
     print("\n\n".join(parts) or "FedOps Agent Studio", flush=True)
 
 
@@ -678,6 +678,43 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise AgentStudioError("Host bridge port must not overlap Studio or Agent ports.")
 
 
+def _auto_mac(args):
+    return (platform.system() == "Darwin" and platform.machine().lower() == "arm64"
+            and args.gpu == "auto" and not args.repair_host
+            and args.image == DEFAULT_IMAGE and args.container_name == DEFAULT_CONTAINER
+            and Path(args.workspace).expanduser().resolve() == DEFAULT_WORKSPACE.resolve())
+
+
+def _native_mac(args):
+    from . import studio_macos as mac
+
+    cache = _runtime_directory().parent / "native"
+    port = mac.NATIVE_PORT if args.port == DEFAULT_STUDIO_PORT else args.port
+    if args.dry_run:
+        _status("Apple Silicon", f"native MPS probe after consent, port {port}; Docker CPU fallback", "PLAN")
+        return 0
+    try:
+        if not mac.trusted(cache):
+            _status("Native Studio", "not authorized; using Docker", "INFO")
+            return None
+        mac.check_port(port)
+        if not shutil.which("uv"):
+            raise RuntimeError("Install uv with python -m pip install uv.")
+        root = cache / mac.DIGEST.split(":")[1]
+        if not (root / ".ready").exists() or not (root / ".venv/bin/python").is_file():
+            docker = _docker_cli()
+            _ensure_daemon(docker, not args.no_start_docker, args.docker_timeout)
+            _status("Native Studio", "preparing verified Studio image and Python environment", "WAIT")
+            root = mac.prepare(docker, cache, args.no_pull)
+        if not mac.mps_available(root):
+            _status("Apple MPS", "compute probe failed; using Docker CPU", "WARN")
+            return None
+        _status("Apple MPS", "forward/backward probe passed; requires MPS-compatible Tasks")
+        return mac.serve(root, port, args.no_browser)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise AgentStudioError(f"{exc} Use --gpu cpu for Docker.") from exc
+
+
 def run_agent_studio(args: argparse.Namespace) -> int:
     print_banner()
     try:
@@ -703,6 +740,10 @@ def run_agent_studio(args: argparse.Namespace) -> int:
                 _status("Native command", _command_text(command), "PLAN")
                 return 0
             return subprocess.call(command)
+        if _auto_mac(args):
+            result = _native_mac(args)
+            if result is not None:
+                return result
         docker = _docker_cli()
         _ensure_daemon(docker, not args.no_start_docker, args.docker_timeout)
         if args.repair_host:
