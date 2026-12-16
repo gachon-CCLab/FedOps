@@ -186,21 +186,42 @@ def _prepare_image(
     return previous, current
 
 
-def _nvidia_runtime_available(docker: str) -> bool:
-    if platform.system() == "Darwin" or not shutil.which("nvidia-smi"):
-        return False
-    result = _run([docker, "info", "--format", "{{json .Runtimes}}"])
-    if result.returncode != 0:
+def _nvidia_runtime_available(docker: str, image: str) -> bool:
+    # WSL2 can expose CUDA without registering a named "nvidia" runtime.
+    if platform.system() == "Darwin":
         return False
     try:
-        runtimes = json.loads((result.stdout or "{}").strip())
-    except ValueError:
+        result = subprocess.run(
+            [docker, "run", "--rm", "--pull=never", "--network=none",
+             "--gpus", "all", "--entrypoint", "nvidia-smi", image, "-L"],
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
         return False
-    return isinstance(runtimes, dict) and "nvidia" in runtimes
+    return result.returncode == 0 and "GPU " in result.stdout
 
 
-def _use_nvidia(docker: str, requested: str) -> bool:
-    available = _nvidia_runtime_available(docker)
+def _render_devices():
+    if platform.system() != "Linux":
+        return []
+    devices = []
+    for node in sorted(Path("/dev/dri").glob("renderD*")):
+        try:
+            vendor = (Path("/sys/class/drm") / node.name / "device/vendor").read_text().strip()
+        except OSError:
+            continue
+        if vendor == "0x1002" and Path("/dev/kfd").is_char_device():
+            if "/dev/kfd" not in devices:
+                devices.append("/dev/kfd")
+        elif vendor != "0x8086":
+            continue
+        if node.is_char_device():
+            devices.append(str(node))
+    return devices
+
+
+def _use_nvidia(docker: str, requested: str, image: str = DEFAULT_IMAGE) -> bool:
+    available = requested != "cpu" and _nvidia_runtime_available(docker, image)
     if requested == "nvidia" and not available:
         raise AgentStudioError(
             "NVIDIA GPU mode was requested, but Docker has no usable NVIDIA runtime. "
@@ -209,6 +230,8 @@ def _use_nvidia(docker: str, requested: str) -> bool:
     enabled = requested == "nvidia" or (requested == "auto" and available)
     if enabled:
         _status("Container GPU", "NVIDIA runtime exposed with --gpus all")
+    elif requested == "auto" and _render_devices():
+        _status("Container GPU", "AMD/Intel render devices; verify PyTorch at sync")
     else:
         detail = "CPU mode"
         if platform.system() == "Darwin":
@@ -440,6 +463,7 @@ def build_container_command(
     token_file: Optional[Path],
     bridge_port: int,
     nvidia: bool,
+    render_devices: Sequence[str] = (),
     bind_address: str = DEFAULT_BIND_ADDRESS,
 ) -> Sequence[str]:
     command = [
@@ -477,6 +501,8 @@ def build_container_command(
         command.extend(["--add-host", "host.docker.internal:host-gateway"])
     if nvidia:
         command.extend(["--gpus", "all"])
+    for device in render_devices:
+        command.extend(["--device", device])
     if token_file is not None:
         command.extend(
             [
@@ -592,6 +618,8 @@ def _wait_for_studio(port: int, timeout: int = 45) -> None:
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--trusted-native-studio", type=Path, metavar="CHECKOUT",
+                        help="Run a trusted Studio checkout and its Tasks directly on the host, outside Docker.")
     parser.add_argument("--image", default=DEFAULT_IMAGE)
     parser.add_argument("--container-name", default=DEFAULT_CONTAINER)
     parser.add_argument("--workspace", default=str(DEFAULT_WORKSPACE))
@@ -643,6 +671,22 @@ def run_agent_studio(args: argparse.Namespace) -> int:
             platform.system(), platform.release(), platform.machine()
         )
         _status("Host", system)
+        if getattr(args, "trusted_native_studio", None):
+            root = args.trusted_native_studio.expanduser().resolve()
+            entry = root / "scripts" / "native_studio.py"
+            python = root / ".venv" / "bin" / "python"
+            if platform.system() not in ("Darwin", "Linux") or not entry.is_file() or not python.is_file():
+                raise AgentStudioError("Native Studio requires a prepared macOS/Linux/WSL checkout and .venv.")
+            if args.gpu != "auto" or args.repair_host:
+                raise AgentStudioError("Native Studio uses automatic device selection; Docker flags do not apply.")
+            command = [str(python), str(entry), "--trust-local-tasks", "--port", str(args.port)]
+            if workspace != DEFAULT_WORKSPACE.resolve():
+                command.extend(["--workspace", str(workspace)])
+            _status("Native Studio", "Task code will run with your host permissions. Ctrl+C to stop.", "WARN")
+            if args.dry_run:
+                _status("Native command", _command_text(command), "PLAN")
+                return 0
+            return subprocess.call(command)
         docker = _docker_cli()
         _ensure_daemon(docker, not args.no_start_docker, args.docker_timeout)
         if args.repair_host:
@@ -653,7 +697,7 @@ def run_agent_studio(args: argparse.Namespace) -> int:
         previous, current = _prepare_image(
             docker, args.image, not args.no_pull, args.dry_run
         )
-        nvidia = _use_nvidia(docker, args.gpu)
+        nvidia = _use_nvidia(docker, args.gpu, args.image)
         token_file, active_bridge_port = _prepare_host_bridge(
             workspace, args.dry_run, args.bridge_port
         )
@@ -666,6 +710,7 @@ def run_agent_studio(args: argparse.Namespace) -> int:
             token_file=token_file,
             bridge_port=active_bridge_port,
             nvidia=nvidia,
+            render_devices=_render_devices() if not nvidia and args.gpu == "auto" else (),
             bind_address=args.bind_address,
         )
         _replace_container(docker, args.container_name, args.dry_run)
