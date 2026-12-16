@@ -14,7 +14,8 @@ import webbrowser
 # Never execute a mutable Docker tag or a user-provided image outside Docker.
 DIGEST = "sha256:9cba6327c759b57c1f41d36759861a95b12e203552828c54b0b3428a27bb482b"
 IMAGE = "gachonccl/fedops-agent-studio@" + DIGEST
-NATIVE_PORT = 24388
+AGENT_PORT_MIN = 24500
+AGENT_PORT_MAX = 24599
 
 
 def trusted(cache):
@@ -88,14 +89,14 @@ def serve(root, port, no_browser):
         PYTHONPATH=os.pathsep.join(str(root / "services" / name / "src")
                                    for name in ("studio-runtime", "studio-api")),
         PYTHONNOUSERSITE="1", STUDIO_HOST="127.0.0.1", STUDIO_PORT=str(port),
-        STUDIO_AGENT_PORT_MIN="24500", STUDIO_AGENT_PORT_MAX="24599",
+        STUDIO_AGENT_PORT_MIN=str(AGENT_PORT_MIN), STUDIO_AGENT_PORT_MAX=str(AGENT_PORT_MAX),
         STUDIO_CORS_ORIGINS=f"http://127.0.0.1:{port},http://localhost:{port}",
         STUDIO_TRUSTED_HOSTS="127.0.0.1,localhost", STUDIO_SESSION_COOKIE=f"studio_native_{port}",
         WORKSPACE_DIR=str(workspace), STUDIO_HOST_WORKSPACE_DIR=str(workspace),
         STUDIO_RUN_HISTORY_DIR=str(workspace / ".fedops-studio/runtime-history"),
         STUDIO_WEB_DIST=str(root / "apps/studio-web/dist"),
     )
-    url = f"http://127.0.0.1:{port}"
+    url = f"http://localhost:{port}"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with subprocess.Popen([str(root / ".venv/bin/python"), "-m", "studio_api.server"],
                           env=env, cwd=root) as process:
@@ -105,7 +106,7 @@ def serve(root, port, no_browser):
                 if process.poll() is not None:
                     raise RuntimeError("Native Studio exited during startup.")
                 try:
-                    with opener.open(url + "/api/v1/health", timeout=1) as response:
+                    with opener.open(f"http://127.0.0.1:{port}/api/v1/health", timeout=1) as response:
                         if response.status == 200:
                             break
                 except OSError:
@@ -122,11 +123,17 @@ def serve(root, port, no_browser):
 
 
 def check_port(port):
-    if port < 1024 or 24500 <= port <= 24599:
+    if port < 1024 or AGENT_PORT_MIN <= port <= AGENT_PORT_MAX:
         raise RuntimeError("Use an unprivileged native port outside 24500–24599.")
-    with socket.socket() as sock:
-        try:
-            sock.bind(("127.0.0.1", port))
-        except OSError as exc:
-            raise RuntimeError(f"Port {port} unavailable. Check http://127.0.0.1:{port} "
-                               "and stop the existing Studio before restarting.") from exc
+    # Native Studio binds all serving ports at startup, even with a custom --port.
+    for candidate in (port, *range(AGENT_PORT_MIN, AGENT_PORT_MAX + 1)):
+        with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind(("127.0.0.1", candidate))
+            except OSError as exc:
+                if candidate != port:
+                    raise RuntimeError(f"Agent serving port {candidate} unavailable. Stop the existing "
+                                       "native Studio first; --port only changes the web port.") from exc
+                raise RuntimeError(f"Port {port} unavailable. Check http://localhost:{port} "
+                                   "and stop the existing Studio before restarting.") from exc

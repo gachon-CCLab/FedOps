@@ -55,8 +55,9 @@ llama-cpp-python 빌드 시 Xcode Command Line Tools와 CMake가 필요할 수 �
 
 - **신뢰한 Task만 실행하세요.** 네이티브 Task는 Docker 격리 없이 Mac 사용자 권한으로 실행됩니다.
   실행 전 MPS 순전파·역전파를 확인합니다. 실제 Task도 MPS를 지원해야 합니다.
-- 기본 주소는 http://127.0.0.1:24388 이며 터미널에서 Ctrl+C로 종료합니다.
-  기존 개발용 Studio가 실행 중이면 먼저 종료하세요. Agent 포트는 24500–24599입니다.
+- 기본 주소는 Docker와 같은 http://localhost:24368 이며 터미널에서 Ctrl+C로 종료합니다.
+  다른 웹 포트가 필요하면 `fedops run agent-studio --port 24388`처럼 지정합니다.
+  네이티브 Agent 포트는 24500–24599로 고정되므로 기존 네이티브 Studio는 먼저 종료하세요.
 - 네이티브 작업공간은 `~/fedops-workspace-native`이며 Docker 작업공간을 변경하거나
   자동 이전하지 않습니다. 기존 Docker 작업공간은 `fedops run agent-studio --gpu cpu`로 엽니다.
 - 동의를 거부하거나 동의 기록이 없는 비대화형 실행, MPS 연산 검사 실패,

@@ -689,7 +689,7 @@ def _native_mac(args):
     from . import studio_macos as mac
 
     cache = _runtime_directory().parent / "native"
-    port = mac.NATIVE_PORT if args.port == DEFAULT_STUDIO_PORT else args.port
+    port = args.port
     if args.dry_run:
         _status("Apple Silicon", f"native MPS probe after consent, port {port}; Docker CPU fallback", "PLAN")
         return 0
