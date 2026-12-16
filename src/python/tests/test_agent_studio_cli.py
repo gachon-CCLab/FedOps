@@ -419,6 +419,23 @@ class AgentStudioCliTest(unittest.TestCase):
         self.assertIn("memory", hardware)
         self.assertIn("gpu", hardware)
 
+    def test_studio_tile_colors_only_on_truecolor_terminals(self):
+        for tty, disabled in [(True, False), (False, False), (True, True)]:
+            output = io.StringIO()
+            env = {"COLORTERM": "truecolor", "TERM": "xterm"}
+            if disabled:
+                env["NO_COLOR"] = "1"
+            with patch.dict(os.environ, env, clear=True), patch.object(sys, "stdout", output), patch.object(output, "isatty", return_value=tty):
+                agent_studio_runner.print_banner()
+            banner = output.getvalue()
+            self.assertIn("FedOps Agent Studio", banner)
+            if tty and not disabled:
+                self.assertIn("\033[38;2;110;193;253m" + "█" * 16 + "\033[0m", banner)
+                self.assertIn("\033[38;2;0;108;239m" + "█" * 12 + "\033[0m", banner)
+            else:
+                self.assertNotIn("\033", banner)
+                self.assertIn("▓" * 16 + "    " + "█" * 12, banner)
+
     def test_ascii_banner_is_part_of_the_fedops_package(self):
         assets = Path(agent_studio_runner.__file__).parent / "assets"
         logo = assets / "fedops_logo_ascii.txt"
