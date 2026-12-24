@@ -15,6 +15,64 @@ from fedops.cli import build_parser
 
 
 class AgentStudioCliTest(unittest.TestCase):
+    def test_docker_hosts_pull_before_replacing_container(self):
+        r = agent_studio_runner
+        for system in ("Linux", "Windows", "Darwin"):
+            args = build_parser().parse_args(["run", "agent-studio", "--no-browser"])
+            calls = []
+            with (
+                self.subTest(system=system),
+                patch.object(r.platform, "system", return_value=system),
+                patch.object(r.platform, "machine", return_value="x86_64"),
+                patch.object(r, "print_banner"), patch.object(Path, "mkdir"),
+                patch.object(r, "_docker_cli", return_value="docker"),
+                patch.object(r, "_ensure_daemon"), patch.object(r, "_use_nvidia", return_value=True),
+                patch.object(r, "_prepare_host_bridge", return_value=(None, 0)),
+                patch.object(r, "_image_id", return_value="image"),
+                patch.object(r, "_run", side_effect=lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "id")),
+                patch.object(r, "_replace_container", side_effect=lambda *a: calls.append("replace")),
+                patch.object(r, "_wait_for_studio"), patch.object(r, "_remove_previous_image"),
+                patch("fedops.studio_macos.running", return_value=None),
+            ):
+                self.assertEqual(r.run_agent_studio(args), 0)
+                self.assertEqual(calls[:2], [["docker", "pull", r.DEFAULT_IMAGE], "replace"])
+                self.assertEqual(calls[2][-1], r.DEFAULT_IMAGE)
+
+    def test_native_update_uses_new_digest_and_remembers_only_after_start(self):
+        from fedops import studio_macos as mac
+        r = agent_studio_runner
+        args = build_parser().parse_args(["run", "agent-studio", "--no-browser"])
+        new = "sha256:" + "b" * 64
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(r, "_runtime_directory", return_value=Path(tmp) / "runtime"),
+            patch.object(mac, "latest_digest", return_value=new) as lookup,
+            patch.object(mac, "running", return_value=None),
+            patch.object(mac, "trusted", return_value=True),
+            patch.object(mac, "check_port"), patch.object(mac.shutil, "which", return_value="uv"),
+            patch.object(r, "_docker_cli", return_value="docker"), patch.object(r, "_ensure_daemon"),
+            patch.object(mac, "prepare") as prepare, patch.object(mac, "mps_available", return_value=True),
+            patch.object(mac, "serve", side_effect=RuntimeError("failed")) as serve,
+        ):
+            cache = Path(tmp) / "native"
+            cache.mkdir()
+            mac.remember(cache, mac.DIGEST)
+            with self.assertRaises(r.AgentStudioError):
+                r._native_mac(args)
+            self.assertEqual(mac.cached_digest(cache), mac.DIGEST)
+            prepare.assert_called_once_with("docker", cache, False, new)
+            serve.side_effect = None
+            self.assertEqual(r._native_mac(args), 0)
+            self.assertEqual(mac.cached_digest(cache), new)
+            lookup.side_effect = OSError("offline")
+            self.assertEqual(r._native_mac(args), 0)
+            prepare.assert_called_with("docker", cache, False, new)
+            lookup.reset_mock()
+            args.no_pull = True
+            self.assertEqual(r._native_mac(args), 0)
+            lookup.assert_not_called()
+            prepare.assert_called_with("docker", cache, True, new)
+
     def test_auto_mac_only_for_standard_apple_silicon_launch(self):
         runner = agent_studio_runner
         for system, arch, options, expected in [
@@ -45,7 +103,9 @@ class AgentStudioCliTest(unittest.TestCase):
             mac, "check_port"
         ) as port, patch.object(mac, "mps_available", return_value=False) as probe, patch.object(
             mac, "serve", return_value=0
-        ) as serve, patch.object(mac.shutil, "which", return_value="uv"):
+        ) as serve, patch.object(mac.shutil, "which", return_value="uv"), patch.object(
+            mac, "latest_digest", return_value=mac.DIGEST
+        ):
             self.assertIsNone(agent_studio_runner._native_mac(args))
             port.assert_not_called()
             trust.return_value = True

@@ -16,14 +16,37 @@ import uuid
 
 # Never execute a mutable Docker tag or a user-provided image outside Docker.
 DIGEST = "sha256:895105d2ce286bf42a44db5cc81f3acc9aeeec1358aa4f4b67c15977a64242a1"
-IMAGE = "gachonccl/fedops-agent-studio@" + DIGEST
+REPOSITORY = "gachonccl/fedops-agent-studio"
 AGENT_PORT_MIN = 24500
 AGENT_PORT_MAX = 24599
 
 
-def trusted(cache):
+def latest_digest():
+    url = f"https://hub.docker.com/v2/repositories/{REPOSITORY}/tags/latest"
+    with urllib.request.urlopen(url, timeout=8) as response:
+        tag = json.loads(response.read(1024 * 1024))
+    if not isinstance(tag, dict) or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(tag.get("digest"))):
+        raise ValueError("Invalid Studio image digest")
+    images = tag.get("images")
+    if not isinstance(images, list) or not any(
+        isinstance(i, dict) and i.get("os") == "linux" and i.get("architecture") == "arm64"
+        for i in images
+    ):
+        raise ValueError("Studio release lacks arm64")
+    return tag["digest"]
+
+
+def cached_digest(cache):
     consent = cache / "trusted-release"
-    if consent.is_file() and consent.read_text().strip() == DIGEST:
+    if consent.is_file():
+        value = consent.read_text().strip()
+        if re.fullmatch(r"sha256:[0-9a-f]{64}", value):
+            return value
+    return None
+
+
+def trusted(cache, digest):
+    if cached_digest(cache) == digest:
         return True
     if not sys.stdin or not sys.stdin.isatty():
         return False
@@ -31,18 +54,23 @@ def trusted(cache):
           "outside Docker. Only run trusted Tasks. Docker and native Studio share "
           "the selected workspace; Python environments are separate.")
     try:
-        answer = input("Trust this Studio release for native execution? [y/N] ")
+        answer = input(f"Trust {REPOSITORY}@{digest} for native execution? [y/N] ")
     except EOFError:
         return False
     if answer.strip().lower() not in ("y", "yes"):
         return False
-    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-    consent.write_text(DIGEST + "\n")
     return True
 
 
-def prepare(docker, cache, no_pull):
-    root = cache / DIGEST.split(":")[1]
+def remember(cache, digest):
+    with tempfile.NamedTemporaryFile(mode="w", dir=cache, delete=False) as out:
+        out.write(digest + "\n")
+    os.replace(out.name, cache / "trusted-release")
+
+
+def prepare(docker, cache, no_pull, digest):
+    image = REPOSITORY + "@" + digest
+    root = cache / digest.split(":")[1]
     python = root / ".venv/bin/python"
     if (root / ".ready").exists() and python.is_file():
         return root
@@ -50,13 +78,13 @@ def prepare(docker, cache, no_pull):
     if not uv:
         raise RuntimeError("Install uv with python -m pip install uv.")
     if not no_pull:
-        subprocess.run([docker, "pull", IMAGE], check=True)
+        subprocess.run([docker, "pull", image], check=True)
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=cache) as temp:
         stage = Path(temp) / "studio"
         stage.mkdir()
         cid = subprocess.check_output(
-            [docker, "create", "--pull=never", IMAGE], text=True
+            [docker, "create", "--pull=never", image], text=True
         ).strip()
         try:
             subprocess.run([docker, "cp", cid + ":/opt/fedops-agent-studio/.", str(stage)], check=True)

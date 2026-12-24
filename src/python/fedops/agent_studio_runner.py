@@ -702,31 +702,48 @@ def _native_mac(args):
         return 0
     try:
         active = mac.running()
+        cached = mac.cached_digest(cache)
+        digest = cached or mac.DIGEST
+        if not args.no_pull:
+            _status("Agent Studio image", f"checking latest {DEFAULT_IMAGE}", "WAIT")
+            try:
+                digest = mac.latest_digest()
+            except (OSError, ValueError) as error:
+                if not cached:
+                    raise AgentStudioError("Cannot check Studio release; no trusted cache available.") from error
+                _status("Agent Studio image", "update check failed; using trusted release", "WARN")
+            else:
+                label = "up to date" if cached == digest else "new release"
+                _status("Agent Studio image", f"{label} ({_short_digest(digest)})")
         if active:
             if active["port"] != port or active["workspace"] != str(workspace):
                 raise RuntimeError("Another native Studio is running. Run fedops stop agent-studio first.")
             if not mac.healthy(port):
                 raise RuntimeError("Native Studio is not responding. Check fedops status agent-studio.")
             _status("Native Studio", f"already running (PID {active['pid']})")
+            if digest != cached:
+                _status("Update available", "Finish jobs, then run fedops stop agent-studio and fedops run agent-studio", "INFO")
             return _native_ready(port, args.no_browser)
-        if not mac.trusted(cache):
+        if not mac.trusted(cache, digest):
             _status("Native Studio", "not authorized; using Docker", "INFO")
             return None
         mac.check_port(port)
         if not shutil.which("uv"):
             raise RuntimeError("Install uv with python -m pip install uv.")
-        root = cache / mac.DIGEST.split(":")[1]
+        root = cache / digest.split(":")[1]
         if not (root / ".ready").exists() or not (root / ".venv/bin/python").is_file():
             docker = _docker_cli()
             _ensure_daemon(docker, not args.no_start_docker, args.docker_timeout)
             _status("Native Studio", "preparing verified Studio image and Python environment", "WAIT")
-            root = mac.prepare(docker, cache, args.no_pull)
+            root = mac.prepare(docker, cache, args.no_pull, digest)
         if not mac.mps_available(root):
             _status("Apple MPS", "compute probe failed; using Docker CPU", "WARN")
             return None
         _status("Apple MPS", "forward/backward probe passed; requires MPS-compatible Tasks")
         _status("Native Studio", "starting in background", "WAIT")
         mac.serve(root, port, workspace)
+        if digest != cached:
+            mac.remember(cache, digest)
         return _native_ready(port, args.no_browser)
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         raise AgentStudioError(f"{exc} Use --gpu cpu for Docker.") from exc
